@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Facebook Comment Exporter
 // @namespace    http://tampermonkey.net/
-// @version      1.1
-// @description  Open-source Facebook comment scraper with nested reply support, auto-downloads JSON export, hierarchical structure, and multi-strategy depth detection
+// @version      1.6
+// @description  Open-source Facebook comment scraper with nested reply support, image reply extraction, auto-downloads JSON export, hierarchical structure, and multi-strategy depth detection
 // @author       Rick Bouma (Disrex Group)
 // @downloadURL  https://github.com/disrex-group/FB-Comments-Exporter-User-script/raw/refs/heads/master/facebook-comment-scraper.user.js
 // @updateURL    https://github.com/disrex-group/FB-Comments-Exporter-User-script/raw/refs/heads/master/facebook-comment-scraper.user.js
@@ -214,15 +214,20 @@
 
         articles.forEach(article => {
             const ariaLabel = article.getAttribute('aria-label');
-            if (ariaLabel && (ariaLabel.includes('Opmerking') || ariaLabel.includes('Comment') || ariaLabel.includes('comment'))) {
-                // Check if it has text content
+            if (ariaLabel && (ariaLabel.includes('Opmerking') || ariaLabel.includes('Comment') || ariaLabel.includes('comment') ||
+                              ariaLabel.includes('Antwoord') || ariaLabel.includes('Reply'))) {
+                // Check if it has text content OR image content
                 const textDivs = article.querySelectorAll('div[dir="auto"]');
                 for (let div of textDivs) {
                     const text = div.textContent.trim();
-                    if (text.length > 5) {
+                    if (text.length > 0) {
                         count++;
                         break;
                     }
+                }
+                // Media-only comments (no text) should also be counted
+                if (extractCommentImages(article).length > 0 || extractCommentVideos(article).length > 0) {
+                    count++;
                 }
             }
         });
@@ -537,11 +542,121 @@
         element.appendChild(label);
     }
 
+            // Extract content images from a comment article (excludes avatars & UI icons)
+    function extractCommentImages(article) {
+        const images = [];
+        const seen = new Set();
+
+        const isContentUrl = (url) =>
+            url &&
+            !url.startsWith('data:') &&
+            !url.includes('static.xx.fbcdn') && !url.includes('static.ak.fbcdn') && // UI icons
+            (url.includes('fbcdn.net') || url.includes('scontent')); // real FB content only
+
+        const isSmall = (el) => {
+            // Skip tiny elements (avatars ~40px, reaction bubbles 16px, UI icons)
+            const w = parseInt(el.getAttribute('width')) || 0;
+            const h = parseInt(el.getAttribute('height')) || 0;
+            if ((w > 0 && w <= 48) || (h > 0 && h <= 48)) return true;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.width <= 48;
+        };
+
+        // 1. Standard <img> tags (Facebook comment photos use scontent/fbcdn URLs)
+        const imgTags = article.querySelectorAll('img');
+        for (let img of imgTags) {
+            const src = img.getAttribute('src') || '';
+            if (!isContentUrl(src)) continue;
+            if (isSmall(img)) continue; // avatars rendered as <img>, reaction bubbles, etc.
+
+            if (!seen.has(src)) {
+                seen.add(src);
+                images.push(src);
+            }
+        }
+
+        // 2. SVG <image> elements (Facebook renders avatars as masked-circle SVG images;
+        //    comment photos can also appear this way)
+        const svgImages = article.querySelectorAll('image[xlink\\:href], image[href]');
+        for (let img of svgImages) {
+            const href = img.getAttribute('xlink:href') || img.getAttribute('href') || '';
+            if (!isContentUrl(href)) continue;
+
+            // Avatar pattern: SVG image wrapped in a masked circle <svg>
+            const svg = img.closest('svg');
+            if (svg && svg.querySelector('mask')) continue;
+
+            if (isSmall(img)) continue;
+
+            if (!seen.has(href)) {
+                seen.add(href);
+                images.push(href);
+            }
+        }
+
+        // 3. Video/GIF poster frames (first frame image, useful fallback when
+        //    the mp4 URL expires)
+        const videoEls = article.querySelectorAll('video');
+        for (let v of videoEls) {
+            const poster = v.getAttribute('poster') || '';
+            if (isContentUrl(poster) && !seen.has(poster)) {
+                seen.add(poster);
+                images.push(poster);
+            }
+        }
+
+        return images;
+    }
+
+    // Extract video/GIF source URLs (mp4) from a comment article
+    function extractCommentVideos(article) {
+        const videos = [];
+        const seen = new Set();
+        const videoEls = article.querySelectorAll('video');
+        for (let v of videoEls) {
+            const src = v.getAttribute('src') || '';
+            if (!src || src.startsWith('data:')) continue;
+            if (!src.includes('fbcdn.net') && !src.includes('scontent')) continue;
+            if (!seen.has(src)) {
+                seen.add(src);
+                videos.push(src);
+            }
+        }
+        return videos;
+    }
+
+    // Extract the persistent photo page URL (photo.php?fbid=...) from a comment,
+    // if it contains a photo. Unlike signed fbcdn image URLs, this link does not expire.
+    function extractPhotoPageUrl(article) {
+        const links = article.querySelectorAll('a[href*="photo.php"], a[href*="photos.fbcdn"], a[href*="/photo/"]');
+        for (let link of links) {
+            const href = link.getAttribute('href');
+            if (href && (href.includes('photo.php') || href.includes('/photo/'))) {
+                return href.startsWith('/') ? `https://www.facebook.com${href.split('?')[0]}` : href;
+            }
+        }
+        return '';
+    }
+
+    // Extract the persistent video page URL (.../videos/<id>/) from a comment,
+    // if it contains a video/GIF. Permanent link, unlike signed mp4 URLs.
+    function extractVideoPageUrl(article) {
+        const links = article.querySelectorAll('a[href*="/videos/"]');
+        for (let link of links) {
+            const href = link.getAttribute('href') || '';
+            if (href.includes('/videos/')) {
+                return href.startsWith('/') ? `https://www.facebook.com${href.split('?')[0]}` : href.split('?')[0];
+            }
+        }
+        return '';
+    }
+
     // Extract comment data
     function extractComment(article, commentIndex = 0) {
         try {
             const comment = {
                 id: `comment_${commentIndex}_${Date.now()}`,
+                commentId: '',
                 parentId: null,
                 author: '',
                 authorName: '',
@@ -553,7 +668,11 @@
                 isReply: false,
                 depth: 0,
                 hasUnloadedReplies: false,
-                replyToAuthor: ''
+                replyToAuthor: '',
+                images: [],
+                photoPageUrl: '',
+                videos: [],
+                videoPageUrl: ''
             };
 
             // Extract profile image
@@ -564,6 +683,22 @@
                     comment.profileImage = href.split('?')[0];
                     break;
                 }
+            }
+
+            // Extract content images (photo replies, etc.) - excludes avatars & UI icons
+            comment.images = extractCommentImages(article);
+            if (comment.images.length > 0) {
+                comment.hasImage = true;
+                comment.photoPageUrl = extractPhotoPageUrl(article);
+                console.log(`📷 Found ${comment.images.length} image(s) in comment ${commentIndex}`);
+            }
+
+            // Extract video/GIF sources
+            comment.videos = extractCommentVideos(article);
+            if (comment.videos.length > 0) {
+                comment.hasVideo = true;
+                comment.videoPageUrl = extractVideoPageUrl(article);
+                console.log(`🎬 Found ${comment.videos.length} video(s)/GIF(s) in comment ${commentIndex}`);
             }
 
             // Extract author name and URL (more robust approach)
@@ -639,11 +774,15 @@
             }
 
             // Extract comment text
+            // Note: div[dir="auto"] only matches the comment body (author name &
+            // timestamp live in span[dir="auto"]), so no min-length threshold is
+            // needed - short comments like "Caps?" are valid. Noise cases are
+            // handled by the exclusions below.
             const textDivs = article.querySelectorAll('div[dir="auto"]');
             for (let div of textDivs) {
                 const text = div.textContent.trim();
 
-                if (text.length > 5 &&
+                if (text.length > 0 &&
                     text !== comment.author &&
                     !text.match(/^\d+\s*(min|hr|h|d|w|m|s|uur|dag|geleden|ago)/i) &&
                     !text.includes('heeft geantwoord') &&
@@ -651,6 +790,19 @@
                     !text.includes('antwoord bekijken') &&
                     !text.includes('antwoorden bekijken')) {
                     comment.text = text;
+                    break;
+                }
+            }
+
+            // Extract Facebook's own stable comment ID from the timestamp link
+            const timeLinksForId = article.querySelectorAll('a[href*="comment_id"], a[href*="reply_comment_id"]');
+            for (let link of timeLinksForId) {
+                const href = link.getAttribute('href') || '';
+                // For replies the URL carries BOTH ids: comment_id (parent) and
+                // reply_comment_id (this reply). Prefer this reply's own id.
+                const m = href.match(/[?&]reply_comment_id=(\d+)/) || href.match(/[?&]comment_id=(\d+)/);
+                if (m) {
+                    comment.commentId = m[1];
                     break;
                 }
             }
@@ -1181,6 +1333,23 @@
         return null;
     }
 
+    // Get a stable unique ID for an article element.
+    // Prefers Facebook's own comment_id; falls back to outerHTML prefix
+    // (the old approach alone caused false "duplicates" when two comments
+    // by the same user shared the same relative timestamp).
+    function getArticleStableId(article) {
+        const timeLinks = article.querySelectorAll('a[href*="comment_id"], a[href*="reply_comment_id"]');
+        for (let link of timeLinks) {
+            const href = link.getAttribute('href') || '';
+            // For replies: comment_id = parent, reply_comment_id = this reply.
+            // Must prefer reply_comment_id, otherwise all replies in a thread
+            // share the parent's ID and get dropped as duplicates.
+            const m = href.match(/[?&]reply_comment_id=(\d+)/) || href.match(/[?&]comment_id=(\d+)/);
+            if (m) return m[1];
+        }
+        return 'html_' + article.outerHTML.substring(0, 500);
+    }
+
     // Scrape modal comments with max limit
     function scrapeModalComments(modal, maxComments) {
         console.log('🔍 Scraping...');
@@ -1212,7 +1381,7 @@
                              ariaLabel.includes('Comment') || ariaLabel.includes('Reply') ||
                              ariaLabel.includes('comment') || ariaLabel.includes('reply'))) {
 
-                const articleId = article.outerHTML.substring(0, 300);
+                const articleId = getArticleStableId(article);
                 if (scrapedComments.has(articleId)) {
                     skippedCount++;
                     continue;
@@ -1221,7 +1390,17 @@
 
                 const comment = extractComment(article, scrapedCount);
 
-                if (comment && comment.text && comment.text.length > 0) {
+                if (!comment) {
+                    console.log(`⚠️ Skipped article (extraction failed) - aria-label: ${ariaLabel.substring(0, 50)}`);
+                    continue;
+                }
+
+                // Accept comments with text OR with media (image-only or video/GIF-only replies)
+                const hasText = comment.text && comment.text.length > 0;
+                const hasImages = comment.images && comment.images.length > 0;
+                const hasVideos = comment.videos && comment.videos.length > 0;
+
+                if (hasText || hasImages || hasVideos) {
                     // NEW: Override depth detection with flat structure analysis
                     const flatDepth = detectDepthFlatStructure(article, articles, articleIndex, comments);
                     comment.depth = flatDepth.depth;
@@ -1255,7 +1434,9 @@
                         showStats: true
                     });
 
-                    console.log(`📝 ${scrapedCount}/${maxComments || '∞'} - Depth ${comment.depth} (${flatDepth.detectionMethod}): ${comment.author || '[NO AUTHOR]'} - "${comment.text.substring(0, 50)}..."`);
+                    const previewText = comment.text ? `"${comment.text.substring(0, 50)}..."` : (comment.hasVideo ? '[VIDEO/GIF ONLY]' : '[IMAGE ONLY]');
+                    const mediaTags = (comment.hasImage ? ` [📷 ${comment.images.length} image(s)]` : '') + (comment.hasVideo ? ` [🎬 ${comment.videos.length} video(s)]` : '');
+                    console.log(`📝 ${scrapedCount}/${maxComments || '∞'} - Depth ${comment.depth} (${flatDepth.detectionMethod}): ${comment.author || '[NO AUTHOR]'} - ${previewText}${mediaTags}`);
 
                     if (comment.hasUnloadedReplies) {
                         console.warn(`⚠️ ${comment.author} has unloaded replies`);
@@ -1356,7 +1537,7 @@
     }
 
     function downloadCSV(data, filename) {
-        const headers = ['ID', 'Parent ID', 'Thread', 'Author', 'Author Name', 'Profile URL', 'Profile Image', 'Text', 'Timestamp', 'Likes', 'Depth', 'Is Reply', 'Reply To', 'Has Unloaded Replies'];
+        const headers = ['ID', 'Comment ID', 'Parent ID', 'Thread', 'Author', 'Author Name', 'Profile URL', 'Profile Image', 'Text', 'Timestamp', 'Likes', 'Depth', 'Is Reply', 'Reply To', 'Has Unloaded Replies', 'Images', 'Photo Page URL', 'Videos', 'Video Page URL'];
         const rows = [headers.join(',')];
 
         data.forEach(c => {
@@ -1366,6 +1547,7 @@
 
             const row = [
                 `"${(c.id || '').replace(/"/g, '""')}"`,
+                `"${(c.commentId || '').replace(/"/g, '""')}"`,
                 `"${(c.parentId || '').replace(/"/g, '""')}"`,
                 `"${threadText.replace(/"/g, '""')}"`,
                 `"${(c.author || '').replace(/"/g, '""')}"`,
@@ -1378,7 +1560,11 @@
                 c.depth || 0,
                 c.isReply ? 'Yes' : 'No',
                 `"${(c.replyToAuthor || '').replace(/"/g, '""')}"`,
-                c.hasUnloadedReplies ? 'Yes' : 'No'
+                c.hasUnloadedReplies ? 'Yes' : 'No',
+                `"${((c.images || []).join('; ')).replace(/"/g, '""')}"`,
+                `"${(c.photoPageUrl || '').replace(/"/g, '""')}"`,
+                `"${((c.videos || []).join('; ')).replace(/"/g, '""')}"`,
+                `"${(c.videoPageUrl || '').replace(/"/g, '""')}"`
             ];
             rows.push(row.join(','));
         });
@@ -1455,6 +1641,10 @@
             });
 
             const unloadedCount = comments.filter(c => c.hasUnloadedReplies).length;
+            const imageCount = comments.filter(c => c.images && c.images.length > 0).length;
+            const videoCount = comments.filter(c => c.videos && c.videos.length > 0).length;
+            console.log(`📷 Comments with images: ${imageCount}`);
+            console.log(`🎬 Comments with videos/GIFs: ${videoCount}`);
             const timestamp = new Date().toISOString().split('T')[0];
 
             // Log stats to console
